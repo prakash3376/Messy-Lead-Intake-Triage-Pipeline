@@ -84,6 +84,18 @@ Open `http://localhost:5173` to submit a lead, upload a CSV, or filter the queue
 
 **Export to CSV** downloads every lead in the active filter. The server quotes all cells and prefixes formula-like text with an apostrophe. [CSV injection guidance](https://owasp.org/www-community/attacks/CSV_Injection)
 
+### Outbound webhooks
+
+Save a public `https://` URL under **Webhook destination**. The dashboard displays the hostname and accepts a replacement URL or a clear action. The URL is stored server-side. This setting is shared by visitors to the public demo. Use a test receiver and synthetic lead data.
+
+When a lead first becomes `AUTO_QUALIFIED` or `APPROVED`, its status and one webhook delivery record commit together. The worker POSTs the structured lead with a `delivery_id` in the body and in the `Idempotency-Key` and `X-Delivery-ID` headers. Rejected leads have no delivery. If the destination was empty at the transition, the trace shows **Not configured** with zero attempts. Changes to the setting apply to future transitions. Each queued delivery and its retries keep the original destination and payload.
+
+The sender requires HTTPS on port 443, validates and pins public DNS addresses on every attempt, and blocks redirects. Each attempt has a five-second deadline and a 32 KiB response body limit. The trace records the attempt start, finish, response status, and any failure. A restarted worker resumes queued deliveries. An interrupted in-flight attempt becomes failed after its two-minute lease expires. [SSRF prevention guidance](https://cheatsheetseries.owasp.org/cheatsheets/Server_Side_Request_Forgery_Prevention_Cheat_Sheet.html)
+
+Open a failed delivery and click **Retry Webhook**. The API queues one retry per observed failed attempt, reusing its delivery ID. A timeout can happen after the receiver accepts the POST, so a later retry can deliver it again. Receivers can deduplicate using `delivery_id`. [Transactional outbox pattern](https://docs.aws.amazon.com/prescriptive-guidance/latest/cloud-design-patterns/transactional-outbox.html)
+
+The destination APIs are `GET` and `PATCH /api/settings/webhook` with `{"destination":"https://…"}` or `{"destination":null}` for writes. To retry a failed delivery with the API, POST `{"attempt_count":1}` to `/api/leads/{lead_id}/webhook/{delivery_id}/retry`, using the observed attempt count.
+
 For the PostgreSQL integration tests, set `TEST_DATABASE_URL` to a test database connection string. The test suite creates an isolated schema and applies the migrations there.
 
 ```powershell

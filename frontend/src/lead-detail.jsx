@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { formatDate, jsonRequest, request } from './api'
 import { StatusPill } from './intake'
+import { WebhookDeliveries } from './webhook'
 
 const optionalFields = {
   contact_name: 'Contact name', email: 'Email address', company_name: 'Company name',
@@ -89,6 +90,9 @@ const eventNames = {
   PROCESSING_DEFERRED: 'Processing deferred', EXTRACTION_SUCCEEDED: 'Extraction succeeded', EXTRACTION_FAILED: 'Extraction failed',
   ENRICHMENT_COMPLETED: 'Enrichment completed', ENRICHMENT_SKIPPED: 'Enrichment skipped', ROUTED: 'Routing decision',
   REVIEW_EDITED: 'Extraction edited', REVIEW_APPROVED: 'Review approved', REVIEW_REJECTED: 'Review rejected',
+  WEBHOOK_QUEUED: 'Webhook queued', WEBHOOK_NOT_CONFIGURED: 'Webhook skipped: destination missing',
+  WEBHOOK_ATTEMPT_STARTED: 'Webhook attempt started', WEBHOOK_DELIVERED: 'Webhook delivered',
+  WEBHOOK_FAILED: 'Webhook failed', WEBHOOK_RETRY_QUEUED: 'Webhook retry queued',
 }
 
 function JsonBlock({ value }) {
@@ -138,6 +142,7 @@ export default function LeadDetail({ id, onClose, onChange }) {
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
   const [revision, setRevision] = useState(0)
+  const delivering = lead?.webhook_deliveries.some(delivery => ['QUEUED', 'SENDING'].includes(delivery.status)) ?? false
 
   useEffect(() => { if (!dialog.current.open) dialog.current.showModal() }, [])
   useEffect(() => {
@@ -148,6 +153,26 @@ export default function LeadDetail({ id, onClose, onChange }) {
     })
     return () => controller.abort()
   }, [id, revision])
+  useEffect(() => {
+    if (!delivering) return
+    const controller = new AbortController()
+    let timer
+    async function poll() {
+      try {
+        const updated = await request(`/api/leads/${id}`, { signal: controller.signal })
+        if (!controller.signal.aborted) {
+          setLead(updated)
+          setError('')
+        }
+      } catch (problem) {
+        if (!controller.signal.aborted) setError(problem.message)
+      } finally {
+        if (!controller.signal.aborted) timer = setTimeout(poll, 1300)
+      }
+    }
+    timer = setTimeout(poll, 900)
+    return () => { controller.abort(); clearTimeout(timer) }
+  }, [id, delivering])
 
   return (
     <dialog className="lead-drawer" ref={dialog} aria-labelledby="detail-heading" onClose={onClose}>
@@ -174,6 +199,13 @@ export default function LeadDetail({ id, onClose, onChange }) {
             {lead.extracted ? <JsonBlock value={lead.extracted} /> : <p className="muted mt-2">Extraction is pending.</p>}
           </details>
           <Enrichment value={lead.enrichment} />
+          <WebhookDeliveries lead={lead} onRetry={updated => {
+            setLead(current => ({
+              ...current, webhook_deliveries: current.webhook_deliveries.map(delivery =>
+                delivery.delivery_id === updated.delivery_id ? updated : delivery),
+            }))
+            setRevision(value => value + 1)
+          }} />
           <Trace events={lead.trace} />
         </>}
       </div>

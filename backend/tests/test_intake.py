@@ -27,6 +27,9 @@ from app.intake_tables import intake_audit_events, intake_records, provider_rate
 from app.main import app, lifespan
 from app.pipeline import LeadPipeline
 from app.provider_limit import GeminiRateLimiter, ProviderBusy
+from app.webhook_service import process_delivery, set_setting
+from app.webhook_tables import webhook_deliveries
+from app.webhook_transport import DeliveryOutcome
 
 ENDPOINT = "/api/ingest"
 BATCH_ENDPOINT = "/api/batches"
@@ -257,7 +260,9 @@ class IntakePostgresTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(record.processing_state, "COMPLETED")
         self.assertIsNone(record.processing_token)
         stages = [event for event in events if event.details is not None]
-        self.assertEqual([event.event_type for event in stages], ["EXTRACTION_SUCCEEDED", "ENRICHMENT_COMPLETED", "ROUTED"])
+        self.assertEqual([event.event_type for event in stages], [
+            "EXTRACTION_SUCCEEDED", "ENRICHMENT_COMPLETED", "ROUTED", "WEBHOOK_NOT_CONFIGURED",
+        ])
         self.assertTrue(all(event.created_at.tzinfo for event in stages))
 
     async def test_expired_claim_can_be_recovered_and_extraction_failure_is_retained(self):
@@ -445,3 +450,113 @@ class IntakePostgresTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual({row["lead_id"] for row in rows}, {original["lead_id"], another["lead_id"]})
         self.assertTrue(all(row["status"] == "REJECTED" for row in rows))
         self.assertIn("'" + raw, [row["raw_text"] for row in rows])
+
+    async def test_webhook_delivery_and_review_deduplication(self):
+        path = "/api/settings/webhook"
+        self.assertEqual((await self.client.get(path)).json(), {"configured": False, "hostname": None})
+        invalid = await self.client.patch(path, json={"destination": "https://127.0.0.1/private-fake-secret"})
+        self.assertEqual(invalid.status_code, 422)
+        self.assertNotIn("private-fake-secret", invalid.text)
+        destination = "https://receiver.example/fixture-token?key=synthetic"
+        with patch("app.webhook_transport.public_addresses", return_value=["8.8.8.8"]):
+            configured = await self.client.patch(path, json={"destination": destination})
+        self.assertEqual(configured.status_code, 200)
+        self.assertEqual((await self.client.get(path)).json(), {"configured": True, "hostname": "receiver.example"})
+        self.assertNotIn("fixture-token", configured.text)
+
+        qualifier = make_extractor()
+        qualified_fields = ExtractedLead(
+            contact_name=None, email="sales@sample.example", company_name=None, company_domain=None,
+            intent="SALES", urgency="LOW", budget=None, summary="Qualified synthetic lead", confidence_score=0.9,
+            missing_fields=["contact_name", "company_name", "company_domain", "budget"],
+        )
+        with patch("app.main.pipeline", LeadPipeline(qualifier)), patch.object(
+            qualifier, "extract", new_callable=AsyncMock, return_value=ExtractionResult(qualified_fields, True),
+        ), patch("app.enrichment.check_mx", new_callable=AsyncMock, return_value=(True, None)):
+            qualified = await self.submit("Synthetic qualification, sales@sample.example")
+            duplicate = await self.submit("Synthetic qualification, sales@sample.example", "dm")
+        self.assertEqual(qualified.json(), duplicate.json())
+        self.assertEqual(qualified.json()["status"], "AUTO_QUALIFIED")
+
+        with patch("app.main.pipeline", LeadPipeline(make_extractor())):
+            queued = (await self.submit("Synthetic approval webhook")).json()
+            rejected = (await self.submit("Synthetic rejected webhook")).json()
+        edits = {key: value for key, value in queued["extracted"].items() if key != "missing_fields"}
+        updated = await self.client.patch(f"/api/leads/{queued['lead_id']}/extracted", json={
+            **edits, "company_name": "Synthetic reviewed company",
+        })
+        self.assertEqual(updated.status_code, 200)
+        review_path = f"/api/leads/{queued['lead_id']}/review"
+        approvals = await asyncio.gather(*[
+            self.client.post(review_path, json={"action": "APPROVE"}) for _ in range(2)
+        ])
+        self.assertEqual([reply.status_code for reply in approvals], [200, 200])
+        rejection = await self.client.post(f"/api/leads/{rejected['lead_id']}/review", json={"action": "REJECT"})
+        self.assertEqual(rejection.json()["webhook_deliveries"], [])
+        paths = [f"/api/leads/{body['lead_id']}" for body in (qualified.json(), queued)]
+        for lead_path in paths:
+            detail = (await self.client.get(lead_path)).json()
+            self.assertEqual(len(detail["webhook_deliveries"]), 1)
+            self.assertEqual(detail["webhook_deliveries"][0]["status"], "QUEUED")
+            self.assertNotIn("fixture-token", json.dumps(detail))
+
+        async def receiver(_destination, payload, _delivery_id):
+            return DeliveryOutcome(202) if payload["status"] == "AUTO_QUALIFIED" else DeliveryOutcome(503, "Receiver returned HTTP 503.")
+
+        with patch("app.webhook_service.post_delivery", side_effect=receiver) as send:
+            await asyncio.gather(*[asyncio.to_thread(process_delivery, self.engine) for _ in range(4)])
+        self.assertEqual(send.await_count, 2)
+        self.assertTrue(all(call.args[0] == destination for call in send.await_args_list))
+        approved_payload = next(call.args[1] for call in send.await_args_list if call.args[1]["status"] == "APPROVED")
+        self.assertEqual(approved_payload["extracted"]["company_name"], "Synthetic reviewed company")
+        self.assertNotIn("raw_text", approved_payload)
+        success = (await self.client.get(paths[0])).json()["webhook_deliveries"][0]
+        failed_detail = (await self.client.get(paths[1])).json()
+        failed = failed_detail["webhook_deliveries"][0]
+        self.assertEqual((success["status"], success["http_status"]), ("DELIVERED", 202))
+        self.assertEqual((failed["status"], failed["attempt_count"], failed["http_status"]), ("FAILED", 1, 503))
+        self.assertTrue(failed["last_attempt_at"] and failed["finished_at"])
+
+        retry_path = f"{paths[1]}/webhook/{failed['delivery_id']}/retry"
+        requests = await asyncio.gather(*[
+            self.client.post(retry_path, json={"attempt_count": 1}) for _ in range(2)
+        ])
+        self.assertTrue(all(reply.json()["status"] == "QUEUED" for reply in requests))
+        with patch("app.webhook_service.post_delivery", return_value=DeliveryOutcome(200)) as send:
+            await asyncio.gather(*[asyncio.to_thread(process_delivery, self.engine) for _ in range(3)])
+        self.assertEqual(send.await_count, 1)
+        self.assertEqual(str(send.await_args.args[2]), failed["delivery_id"])
+        self.assertEqual(send.await_args.args[1], approved_payload)
+        self.assertEqual((await self.client.post(retry_path, json={"attempt_count": 1})).json()["status"], "DELIVERED")
+        detail = (await self.client.get(paths[1])).json()
+        self.assertEqual(detail["webhook_deliveries"][0]["attempt_count"], 2)
+        events = [event for event in detail["trace"] if event["event_type"].startswith("WEBHOOK_")]
+        self.assertEqual([event["event_type"] for event in events], [
+            "WEBHOOK_QUEUED", "WEBHOOK_ATTEMPT_STARTED", "WEBHOOK_FAILED", "WEBHOOK_RETRY_QUEUED",
+            "WEBHOOK_ATTEMPT_STARTED", "WEBHOOK_DELIVERED",
+        ])
+        self.assertEqual(events[2]["details"]["http_status"], 503)
+        self.assertEqual(events[-1]["details"]["http_status"], 200)
+        self.assertEqual((await self.client.patch(path, json={"destination": None})).json()["configured"], False)
+
+    async def test_webhook_without_setting_and_interrupted_attempt(self):
+        with patch("app.main.pipeline", LeadPipeline(make_extractor())):
+            for text, configured in (("Synthetic webhook missing", False), ("Synthetic interrupted webhook", True)):
+                set_setting(self.engine, "https://receiver.example/test" if configured else None)
+                lead_id = (await self.submit(text)).json()["lead_id"]
+                approved = (await self.client.post(f"/api/leads/{lead_id}/review", json={"action": "APPROVE"})).json()
+                record = approved["webhook_deliveries"][0]
+                self.assertEqual(record["status"], "QUEUED" if configured else "NOT_CONFIGURED")
+                self.assertEqual(record["attempt_count"], 0)
+        with self.engine.begin() as connection:
+            connection.execute(webhook_deliveries.update().where(webhook_deliveries.c.id == UUID(record["delivery_id"])).values(
+                status="SENDING", attempt_count=1, last_attempt_at=func.now(), claim_token=uuid4(),
+                claim_expires_at=func.now() - timedelta(seconds=1),
+            ))
+        with patch("app.webhook_service.post_delivery") as send:
+            self.assertTrue(await asyncio.to_thread(process_delivery, self.engine))
+            send.assert_not_called()
+        detail = (await self.client.get(f"/api/leads/{lead_id}")).json()
+        self.assertEqual(detail["webhook_deliveries"][0]["status"], "FAILED")
+        self.assertIn("interrupted", detail["webhook_deliveries"][0]["error"])
+        set_setting(self.engine, None)

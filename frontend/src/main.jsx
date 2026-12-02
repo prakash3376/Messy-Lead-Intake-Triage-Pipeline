@@ -3,6 +3,7 @@ import { createRoot } from 'react-dom/client'
 import { formatDate, request, statusNames } from './api'
 import { CsvIntake, SingleIntake, StatusPill } from './intake'
 import LeadDetail from './lead-detail'
+import { WebhookSettings } from './webhook'
 import './index.css'
 
 const pageSize = 25
@@ -119,7 +120,7 @@ function App() {
         <div className="mx-auto flex max-w-[1440px] flex-wrap items-center justify-between gap-3 px-5 py-4 sm:px-8">
           <a className="brand" href="#dashboard"><span aria-hidden="true" className="brand-mark"><i /><i /><i /></span>Lead Intake</a>
           <nav aria-label="Dashboard sections" className="flex gap-5 text-sm font-semibold">
-            <a href="#intake">Intake</a><a href="#lead-queue">Lead queue</a>
+            <a href="#intake">Intake</a><a href="#lead-queue">Lead queue</a><a href="#webhook-settings">Webhook</a>
           </nav>
         </div>
       </header>
@@ -129,7 +130,11 @@ function App() {
           <p className="muted mt-2">Submit inbound messages, review routing, and export leads.</p>
         </div>
         <div className="grid items-start gap-5 lg:grid-cols-[minmax(290px,340px)_minmax(0,1fr)] lg:gap-6">
-          <div className="space-y-5"><SingleIntake onChange={refresh} onOpen={setSelected} /><CsvIntake onChange={refresh} onOpen={setSelected} /></div>
+          <div className="space-y-5">
+            <SingleIntake onChange={refresh} onOpen={setSelected} />
+            <CsvIntake onChange={refresh} onOpen={setSelected} />
+            <WebhookSettings />
+          </div>
           <LeadQueue revision={revision} onOpen={setSelected} />
         </div>
       </main>

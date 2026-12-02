@@ -31,6 +31,9 @@ from .pipeline import LeadPipeline
 from .provider_limit import GeminiRateLimiter
 from .review_models import LeadDetail, LeadFilter, LeadPage, ReviewAction, ReviewFields
 from .review_service import export_leads, list_leads, read_lead, update_review
+from .webhook_models import RetryWebhook, WebhookDelivery, WebhookSetting, WebhookSettingUpdate
+from .webhook_service import get_setting, retry_delivery, run_webhook_worker, set_setting
+from .webhook_transport import DestinationError, WEBHOOK_TIMEOUT, resolve_destination
 
 
 class HealthResponse(BaseModel):
@@ -43,6 +46,7 @@ engine = (
         settings.database_url.get_secret_value(),
         isolation_level="READ COMMITTED",
         pool_pre_ping=True,
+        hide_parameters=True,
         connect_args={"connect_timeout": 5},
     )
     if settings.database_url is not None
@@ -60,16 +64,18 @@ pipeline = (
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    if engine is None or pipeline is None:
+    if engine is None:
         yield
         return
     stop = asyncio.Event()
-    workers = asyncio.create_task(run_batch_workers(engine, pipeline, stop))
+    workers = [asyncio.create_task(run_webhook_worker(engine, stop))]
+    if pipeline is not None:
+        workers.append(asyncio.create_task(run_batch_workers(engine, pipeline, stop)))
     try:
         yield
     finally:
         stop.set()
-        await workers
+        await asyncio.gather(*workers)
 
 
 app = FastAPI(title="Messy Lead Intake & Triage Pipeline", lifespan=lifespan)
@@ -82,6 +88,8 @@ app.add_middleware(
 
 @app.exception_handler(RequestValidationError)
 async def handle_validation(request: Request, exc: RequestValidationError) -> JSONResponse:
+    if request.method == "PATCH" and request.url.path == "/api/settings/webhook":
+        return JSONResponse(status_code=422, content={"detail": "Provide a valid HTTPS destination URL or null to clear it."})
     if request.method != "POST" or request.url.path != "/api/ingest":
         return await request_validation_exception_handler(request, exc)
 
@@ -190,7 +198,7 @@ def download_leads(database: DashboardEngine, status: LeadFilter | None = None) 
 
 @app.get("/api/leads/{lead_id}")
 def lead_detail(lead_id: UUID, database: DashboardEngine) -> LeadDetail:
-    with database.connect() as connection:
+    with database.connect().execution_options(isolation_level="REPEATABLE READ") as connection:
         return read_lead(connection, lead_id)
 
 
@@ -202,3 +210,30 @@ def edit_extracted(lead_id: UUID, edits: ReviewFields, database: DashboardEngine
 @app.post("/api/leads/{lead_id}/review")
 def decide_review(lead_id: UUID, decision: ReviewAction, database: DashboardEngine) -> LeadDetail:
     return update_review(database, lead_id, action=decision.action)
+
+
+@app.get("/api/settings/webhook")
+def webhook_setting(database: DashboardEngine, response: Response) -> WebhookSetting:
+    response.headers["Cache-Control"] = "no-store"
+    return get_setting(database)
+
+
+@app.patch("/api/settings/webhook")
+async def save_webhook_setting(change: WebhookSettingUpdate, database: DashboardEngine) -> WebhookSetting:
+    if change.destination is None:
+        return await run_in_threadpool(set_setting, database, None)
+    try:
+        async with asyncio.timeout(WEBHOOK_TIMEOUT):
+            url, _, _ = await resolve_destination(change.destination.get_secret_value().strip())
+    except TimeoutError:
+        raise HTTPException(422, "Destination validation timed out. Try again.") from None
+    except DestinationError as error:
+        raise HTTPException(422, str(error)) from None
+    return await run_in_threadpool(set_setting, database, str(url))
+
+
+@app.post("/api/leads/{lead_id}/webhook/{delivery_id}/retry")
+def retry_webhook(
+    lead_id: UUID, delivery_id: UUID, retry: RetryWebhook, database: DashboardEngine,
+) -> WebhookDelivery:
+    return retry_delivery(database, lead_id, delivery_id, retry.attempt_count)

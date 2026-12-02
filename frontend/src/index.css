@@ -58,7 +58,7 @@ select.field { appearance: none; padding-right: 2.2rem; background-image: linear
 .filter[aria-pressed="true"] { color: var(--teal-dark); background: #d9f2ec; border-color: #8dcbbd; }
 .status-pill { display: inline-flex; width: fit-content; white-space: nowrap; padding: .18rem .52rem; border-radius: .4rem; background: #e7eef3; color: #304e5f; font-size: .875rem; line-height: 1.35; font-weight: 670; }
 .status-pill[data-status="NEEDS_REVIEW"], .status-pill[data-status="PENDING"] { background: #fff1ce; color: #774408; }
-.status-pill[data-status="AUTO_QUALIFIED"], .status-pill[data-status="APPROVED"], .status-pill[data-status="COMPLETED"] { background: #dcf3e8; color: #125a42; }
+.status-pill[data-status="AUTO_QUALIFIED"], .status-pill[data-status="APPROVED"], .status-pill[data-status="COMPLETED"], .status-pill[data-status="DELIVERED"] { background: #dcf3e8; color: #125a42; }
 .status-pill[data-status="REJECTED"], .status-pill[data-status="INVALID"], .status-pill[data-status="FAILED"] { background: #f9e5eb; color: #882a42; }
 progress { height: .5rem; accent-color: var(--teal); overflow: hidden; border-radius: .5rem; background: #e3eeef; }
 progress::-webkit-progress-bar { background: #e3eeef; }

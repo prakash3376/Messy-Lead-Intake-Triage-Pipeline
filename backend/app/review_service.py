@@ -9,6 +9,7 @@ from sqlalchemy.dialects.postgresql import JSONB, insert
 from .intake_tables import intake_audit_events, intake_records
 from .review_models import LeadDetail, LeadFilter, LeadPage, LeadSummary, ReviewFields
 from .review_tables import lead_reviews
+from .webhook_service import enqueue_delivery, list_deliveries
 
 records = intake_records.c
 reviews = lead_reviews.c
@@ -51,6 +52,7 @@ def read_lead(connection: Connection, lead_id: UUID) -> LeadDetail:
         created_at=row.created_at, status=row.review_status or original.get("status", row.processing_state),
         extracted=row.review_extracted or original.get("extracted"), enrichment=original.get("enrichment"),
         routing_reason=original.get("routing_reason"), review_reason=review_reason.get(row.review_status), trace=trace,
+        webhook_deliveries=list_deliveries(connection, lead_id),
     )
 
 
@@ -88,6 +90,10 @@ def update_review(
             lead_id=lead_id, source=lead.source, external_id=lead.external_id,
             event_type=f"REVIEW_{target}" if target else "REVIEW_EDITED", details=details,
         ))
+        if target == "APPROVED":
+            enqueue_delivery(connection, lead_id, {
+                **original, "status": target, "extracted": extracted, "routing_reason": review_reason[target],
+            })
         return read_lead(connection, lead_id)
 
 

@@ -2,7 +2,7 @@ from alembic import context
 from sqlalchemy import create_engine
 from sqlalchemy.pool import NullPool
 
-from app import batch_tables, review_tables  # noqa: F401 - Register both sets of tables.
+from app import batch_tables, review_tables, webhook_tables  # noqa: F401 - Register application tables.
 from app.config import Settings
 from app.intake_tables import metadata
 

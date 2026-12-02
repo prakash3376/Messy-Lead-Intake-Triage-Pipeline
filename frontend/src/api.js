@@ -21,6 +21,7 @@ export function jsonRequest(method, body) {
 export const statusNames = {
   AUTO_QUALIFIED: 'Auto-Qualified', NEEDS_REVIEW: 'Needs Review', APPROVED: 'Approved', REJECTED: 'Rejected',
   PENDING: 'Pending', PROCESSING: 'Processing', QUEUED: 'Queued', COMPLETED: 'Completed', INVALID: 'Invalid', FAILED: 'Failed',
+  SENDING: 'Sending', DELIVERED: 'Delivered', NOT_CONFIGURED: 'Not configured',
 }
 
 export function formatDate(value) {

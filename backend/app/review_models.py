@@ -7,6 +7,7 @@ from pydantic import BaseModel, ConfigDict, field_validator
 from .enrichment import email_domain, normalize_domain
 from .extraction import OPTIONAL_FIELDS
 from .intake_models import EnrichmentResult, ExtractedLead, LeadFields, RoutingStatus, Source
+from .webhook_models import WebhookDelivery
 
 LeadFilter = Literal["AUTO_QUALIFIED", "NEEDS_REVIEW", "APPROVED", "REJECTED"]
 LeadStatus = RoutingStatus | Literal["APPROVED", "PENDING", "PROCESSING"]
@@ -82,3 +83,4 @@ class LeadDetail(BaseModel):
     routing_reason: str | None
     review_reason: str | None
     trace: list[TraceEvent]
+    webhook_deliveries: list[WebhookDelivery]

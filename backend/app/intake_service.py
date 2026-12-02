@@ -11,6 +11,7 @@ from .intake_models import IngestResponse, IntakePending, IntakeProcessing, Inta
 from .intake_tables import intake_audit_events, intake_records
 from .pipeline import LeadPipeline
 from .provider_limit import ProviderBusy
+from .webhook_service import enqueue_delivery
 
 PROCESSING_LEASE = timedelta(minutes=2)
 
@@ -129,4 +130,6 @@ def submit_intake(
             }
             for event in processed.events
         ])
+        if processed.response.status == "AUTO_QUALIFIED":
+            enqueue_delivery(connection, lead_id, processed.response.model_dump(mode="json"))
     return IntakeResult(201, processed.response)
