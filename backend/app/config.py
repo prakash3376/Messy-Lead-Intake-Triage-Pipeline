@@ -15,3 +15,4 @@ class Settings(BaseSettings):
     database_url: SecretStr | None = None
     gemini_api_key: SecretStr | None = None
     gemini_model: str = Field(default="gemini-3.1-flash-lite", pattern=r"^[a-zA-Z0-9][a-zA-Z0-9._-]*$")
+    gemini_requests_per_minute: int = Field(default=5, ge=1, le=60)

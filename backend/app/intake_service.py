@@ -10,6 +10,7 @@ from sqlalchemy.dialects.postgresql import insert
 from .intake_models import IngestResponse, IntakePending, IntakeProcessing, IntakeSubmission
 from .intake_tables import intake_audit_events, intake_records
 from .pipeline import LeadPipeline
+from .provider_limit import ProviderBusy
 
 PROCESSING_LEASE = timedelta(minutes=2)
 
@@ -95,7 +96,21 @@ def submit_intake(
         ))
 
     # External calls run after releasing the transaction and its database connection.
-    processed = asyncio.run(pipeline.run(str(lead_id), record.raw_text))
+    try:
+        processed = asyncio.run(pipeline.run(str(lead_id), record.raw_text))
+    except ProviderBusy:
+        with engine.begin() as connection:
+            released = connection.execute(
+                intake_records.update().where(
+                    intake_records.c.id == lead_id, intake_records.c.processing_token == token,
+                ).values(processing_state="PENDING", processing_token=None).returning(intake_records.c.id)
+            ).scalar_one_or_none()
+            if released is None:
+                return current_result(connection, lead_id)
+            connection.execute(intake_audit_events.insert().values(
+                lead_id=lead_id, event_type="PROCESSING_DEFERRED", source=record.source, external_id=record.external_id,
+            ))
+        return IntakeResult(503, IntakePending(lead_id=str(lead_id), error="Provider is busy. Lead saved. Retry shortly."))
     with engine.begin() as connection:
         completed = connection.execute(
             intake_records.update().where(

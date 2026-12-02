@@ -7,6 +7,7 @@ import aiohttp
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError, field_validator
 
 from .intake_models import ExtractedLead
+from .provider_limit import GeminiRateLimiter, ProviderBusy
 
 GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models"
 OPTIONAL_FIELDS = ("contact_name", "email", "company_name", "company_domain", "budget")
@@ -69,6 +70,7 @@ class ExtractionResult:
     lead: ExtractedLead | None
     actionable: bool
     errors: tuple[str, ...] = ()
+    attempts: int = 1
 
 
 def ground_extraction(output: GeminiLead, raw_text: str) -> ExtractedLead:
@@ -89,19 +91,29 @@ def ground_extraction(output: GeminiLead, raw_text: str) -> ExtractedLead:
 
 
 class GeminiExtractor:
-    def __init__(self, api_key: SecretStr, model: str, timeout_seconds: float = 12):
+    def __init__(
+        self, api_key: SecretStr, model: str, timeout_seconds: float = 12, limiter: GeminiRateLimiter | None = None,
+    ):
         self.api_key = api_key
         self.model = model
         self.timeout_seconds = timeout_seconds
+        self.limiter = limiter
 
     async def extract(self, raw_text: str) -> ExtractionResult:
         errors = []
         for attempt in range(2):
+            if self.limiter is not None:
+                try:
+                    await self.limiter.acquire()
+                except ProviderBusy:
+                    if not errors:
+                        raise
+                    return ExtractionResult(None, False, (*errors, "gemini_retry_deferred"), attempts=attempt)
             try:
                 async with asyncio.timeout(self.timeout_seconds):
                     response = await self._request(raw_text)
                     output = self._decode(response)
-                return ExtractionResult(ground_extraction(output, raw_text), output.actionable, tuple(errors))
+                return ExtractionResult(ground_extraction(output, raw_text), output.actionable, tuple(errors), attempt + 1)
             except (TimeoutError, aiohttp.ClientError) as error:
                 failure = ExtractionError(
                     "gemini_timeout" if isinstance(error, TimeoutError) else "gemini_network_error",
@@ -112,7 +124,7 @@ class GeminiExtractor:
             errors.append(failure.code)
             if not failure.retryable or attempt == 1:
                 break
-        return ExtractionResult(None, False, tuple(errors))
+        return ExtractionResult(None, False, tuple(errors), len(errors))
 
     async def _request(self, raw_text: str) -> bytes:
         payload = {

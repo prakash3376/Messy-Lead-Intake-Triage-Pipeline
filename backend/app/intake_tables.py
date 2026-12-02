@@ -43,3 +43,10 @@ intake_audit_events = sa.Table(
     sa.Column("created_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()),
     sa.Index("ix_intake_audit_events_lead_id_id", "lead_id", "id"),
 )
+
+provider_rate_limits = sa.Table(
+    "provider_rate_limits",
+    metadata,
+    sa.Column("provider", sa.String(32), primary_key=True),
+    sa.Column("next_start_at", sa.DateTime(timezone=True), nullable=False),
+)

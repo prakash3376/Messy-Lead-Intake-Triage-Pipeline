@@ -61,6 +61,21 @@ The API saves valid input and returns `201` with `lead_id`, `status`, `extracted
 
 Email verification looks for a non-null DNS MX record and checks a list of common free providers. A final website `2xx` verifies availability. Title extraction is optional. The website check has a five-second deadline across DNS, connection, redirects, and body reads. It validates and pins public addresses at each hop and inspects at most 128 KiB for the title. Results and errors are stored with the lead and its audit trace.
 
+### CSV batches
+
+Upload one UTF-8 CSV using multipart field `file`. The header must contain `source` and `raw_text`, with optional `external_id`, in any order. Each column can appear once. Use an empty cell for an absent `external_id`. A file can contain up to 100 data records and 128 KiB, with a 144 KiB limit on the complete multipart request. The same source and field length validation applies as for direct intake.
+
+```powershell
+$upload = curl.exe -fsS -F 'file=@synthetic.csv;type=text/csv' http://127.0.0.1:8000/api/batches | ConvertFrom-Json
+curl.exe -fsS "http://127.0.0.1:8000$($upload.status_url)"
+```
+
+`POST /api/batches` returns `202` after saving the batch and its rows, including invalid rows. Poll `GET /api/batches/{batch_id}` using `status_url` for counts and per-row status. `row_number` is the physical line where the record starts, with the header on line 1. Quoted multiline fields retain their newlines. Invalid rows with known boundaries do not interrupt parsing. If quoting makes the next boundary uncertain, the API marks that record invalid, reports a warning, and processes the rows it could read. A batch is `COMPLETED` once every row is `COMPLETED`, `INVALID`, or `FAILED`. Provider extraction failures mark a row `FAILED` and keep its linked lead in `NEEDS_REVIEW`.
+
+Each API process runs three CSV worker slots when Gemini is configured. Direct intake and CSV share one PostgreSQL rate limit for all Gemini attempts, including retries. `GEMINI_REQUESTS_PER_MINUTE` defaults to 5. Set it at or below the project's quota. When a first attempt cannot get a slot within 15 seconds, CSV retries the row later and direct intake returns `503 PENDING`. This setting controls request starts. Gemini also applies token and daily limits. [Gemini rate limits](https://aistudio.google.com/docs/rate-limits)
+
+Queued rows resume after a restart. An interrupted claim becomes eligible again after its two-minute lease expires. If the lead was saved before the interruption, the worker reuses its completed intake response. A graceful shutdown lets active rows finish. Without a Gemini key, uploads are accepted and valid rows stay queued until an API process starts with a key.
+
 For the PostgreSQL integration tests, set `TEST_DATABASE_URL` to a test database connection string. The test suite creates an isolated schema and applies the migrations there.
 
 ```powershell

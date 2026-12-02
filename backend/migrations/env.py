@@ -3,7 +3,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.pool import NullPool
 
 from app.config import Settings
-from app.intake_tables import metadata
+from app.batch_tables import metadata
 
 configured_url = Settings().database_url
 if configured_url is None:

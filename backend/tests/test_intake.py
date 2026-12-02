@@ -1,4 +1,7 @@
 import asyncio
+import csv
+import io
+import json
 import os
 import unittest
 from datetime import UTC, datetime, timedelta
@@ -11,17 +14,51 @@ from alembic import command
 from alembic.config import Config
 from httpx import ASGITransport, AsyncClient
 from pydantic import SecretStr
-from sqlalchemy import create_engine, select
+from sqlalchemy import create_engine, func, select
 from sqlalchemy.engine import make_url
 from sqlalchemy.schema import CreateSchema, DropSchema
 
-from app.extraction import ExtractionResult, GeminiExtractor
+from app.batch_tables import csv_batch_rows
+from app.batch_worker import claim_row
+from app.csv_upload import MAX_CSV_BYTES, MAX_REQUEST_BYTES
+from app.extraction import ExtractionError, ExtractionResult, GeminiExtractor
 from app.intake_models import MAX_RAW_TEXT_LENGTH, ExtractedLead
-from app.intake_tables import intake_audit_events, intake_records
-from app.main import app
+from app.intake_tables import intake_audit_events, intake_records, provider_rate_limits
+from app.main import app, lifespan
 from app.pipeline import LeadPipeline
+from app.provider_limit import GeminiRateLimiter, ProviderBusy
 
 ENDPOINT = "/api/ingest"
+BATCH_ENDPOINT = "/api/batches"
+
+
+def make_csv(rows):
+    stream = io.StringIO(newline="")
+    writer = csv.writer(stream)
+    writer.writerow(["source", "raw_text", "external_id"])
+    writer.writerows(rows)
+    return stream.getvalue().encode()
+
+
+def make_extractor(limiter=None):
+    extractor = GeminiExtractor(SecretStr("synthetic-test-key"), "test-model", limiter=limiter)
+
+    async def provider(raw_text):
+        if raw_text == "Synthetic malformed output":
+            return b"{"
+        if raw_text == "Synthetic provider failure":
+            raise ExtractionError("gemini_http_503", retryable=True)
+        model_output = dict(
+            contact_name=None, email=None, company_name=None, company_domain=None, budget=None,
+            intent="SALES", urgency="LOW", summary="Synthetic request", confidence_score=0.75,
+            missing_fields=[], actionable=True,
+        )
+        return json.dumps({"candidates": [{
+            "finishReason": "STOP", "content": {"parts": [{"text": json.dumps(model_output)}]},
+        }]}).encode()
+
+    extractor._request = AsyncMock(side_effect=provider)
+    return extractor
 
 
 class IntakeValidationTests(unittest.IsolatedAsyncioTestCase):
@@ -89,6 +126,19 @@ class IntakePostgresTests(unittest.IsolatedAsyncioTestCase):
         return await self.client.post(
             ENDPOINT, json={"raw_text": raw_text, "source": source, "external_id": external_id}
         )
+
+    async def upload(self, content):
+        return await self.client.post(BATCH_ENDPOINT, files={"file": ("batch.csv", content, "text/csv")})
+
+    async def wait_for_batch(self, path):
+        async with asyncio.timeout(10):
+            while True:
+                response = await self.client.get(path)
+                self.assertEqual(response.status_code, 200)
+                body = response.json()
+                if body["status"] == "COMPLETED":
+                    return body
+                await asyncio.sleep(0.05)
 
     async def test_preserves_original_while_deduplicating_normalized_text(self):
         raw_text = "  Synthetic  demo request\r\nFrom Example Co  "
@@ -232,3 +282,112 @@ class IntakePostgresTests(unittest.IsolatedAsyncioTestCase):
                 lead_id=lead_id, event_type="EXTRACTION_FAILED",
             )).one()
         self.assertEqual(event.details, {"errors": ["gemini_invalid_output"] * 2, "attempts": 2})
+
+    async def test_mixed_csv_batch_and_direct_intake_share_provider_limit(self):
+        multiline = "Synthetic main line\r\nSecond line with a comma, and a quote \""
+        rows = [
+            ("email", multiline, "original"), ("dm", multiline.replace("\r\n", "\n"), "duplicate"),
+            ("", "Missing source", ""), ("form", "", ""), ("form",),
+            ("csv", "Invalid source", ""), ("email", "Synthetic malformed output", ""),
+            ("email", "Synthetic provider failure", ""),
+        ] + [("transcript", f"Synthetic valid row {number}", "") for number in range(24)]
+        limiter = GeminiRateLimiter(self.engine, timedelta(milliseconds=15))
+        extractor = make_extractor(limiter)
+
+        accepted = await self.upload(make_csv(rows))
+        self.assertEqual(accepted.status_code, 202)
+        self.assertEqual(accepted.json()["total_rows"], 32)
+        path = accepted.headers["Location"]
+        initial = (await self.client.get(path)).json()
+        self.assertEqual(initial["counts"], dict(queued=28, processing=0, completed=0, invalid=4, failed=0))
+        extractor._request.assert_not_called()
+
+        with patch("app.main.pipeline", LeadPipeline(extractor)):
+            async with lifespan(app):
+                direct, batch = await asyncio.gather(
+                    self.submit("Synthetic concurrent direct request"), self.wait_for_batch(path),
+                )
+        self.assertEqual(direct.status_code, 201)
+        self.assertEqual(batch["counts"], dict(queued=0, processing=0, completed=26, invalid=4, failed=2))
+        self.assertEqual(batch["processed_rows"], 32)
+        result_rows = batch["rows"]
+        self.assertEqual([row["row_number"] for row in result_rows[:3]], [2, 4, 6])
+        self.assertEqual(result_rows[0]["lead_id"], result_rows[1]["lead_id"])
+        self.assertIn("source", result_rows[2]["error"])
+        self.assertIn("raw_text", result_rows[3]["error"])
+        self.assertIn("Expected 3 fields", result_rows[4]["error"])
+        self.assertTrue(all(row["routing_status"] == "NEEDS_REVIEW" for row in result_rows[6:8]))
+        self.assertTrue(all(row["error"] for row in result_rows[6:8]))
+        self.assertEqual(result_rows[-1]["status"], "COMPLETED")
+        self.assertEqual(extractor._request.await_count, 30)
+        with self.engine.connect() as connection:
+            record = connection.execute(select(intake_records).filter_by(id=UUID(result_rows[0]["lead_id"]))).one()
+        self.assertIn(record.raw_text, {multiline, multiline.replace("\r\n", "\n")})
+
+    async def test_restart_reclaims_expired_row_and_replays_saved_lead(self):
+        raw = "Synthetic lead finished before worker crash"
+        accepted = await self.upload(make_csv([("email", raw, ""), ("form", "Synthetic still queued row", "")]))
+        path = accepted.json()["status_url"]
+        row = await asyncio.to_thread(claim_row, self.engine)
+        self.assertEqual(str(row.batch_id), accepted.json()["batch_id"])
+        extractor = make_extractor()
+        with patch("app.main.pipeline", LeadPipeline(extractor)):
+            # The lead committed, but the worker disappeared before marking the CSV row complete.
+            original = await self.submit(raw)
+            self.assertEqual(original.status_code, 201)
+            async with lifespan(app):
+                async with asyncio.timeout(3):
+                    while True:
+                        current = (await self.client.get(path)).json()
+                        if current["counts"]["completed"] == 1:
+                            break
+                        await asyncio.sleep(0.05)
+            self.assertEqual(current["rows"][0]["status"], "PROCESSING")
+            with self.engine.begin() as connection:
+                connection.execute(csv_batch_rows.update().where(
+                    csv_batch_rows.c.batch_id == row.batch_id, csv_batch_rows.c.row_number == row.row_number,
+                ).values(available_at=datetime.now(UTC) - timedelta(seconds=1)))
+            async with lifespan(app):
+                finished = await self.wait_for_batch(path)
+        self.assertEqual(finished["counts"]["completed"], 2)
+        self.assertEqual(finished["rows"][0]["lead_id"], original.json()["lead_id"])
+        self.assertEqual(extractor._request.await_count, 2)
+
+    async def test_limits_and_unknown_batch_through_http(self):
+        cases = [
+            (b"wrong,header\n", 400),
+            (b"source,raw_text\n" + b"email,row\n" * 101, 413),
+            (b"x" * (MAX_CSV_BYTES + 1), 413),
+            (b"x" * (MAX_REQUEST_BYTES + 1), 413),
+        ]
+        for content, status in cases:
+            self.assertEqual((await self.upload(content)).status_code, status)
+        self.assertEqual((await self.client.get(f"{BATCH_ENDPOINT}/{uuid4()}")).status_code, 404)
+
+    async def test_rate_limit_is_shared_across_instances(self):
+        limiter_a = GeminiRateLimiter(self.engine, timedelta(seconds=1), max_wait_seconds=0.01)
+        limiter_b = GeminiRateLimiter(self.engine, timedelta(seconds=1), max_wait_seconds=0.01)
+        await asyncio.sleep(0.05)
+        results = await asyncio.gather(limiter_a.acquire(), limiter_b.acquire(), return_exceptions=True)
+        self.assertEqual(sum(result is None for result in results), 1)
+        self.assertEqual(sum(isinstance(result, ProviderBusy) for result in results), 1)
+
+    async def test_provider_capacity_defers_direct_intake_without_losing_lead(self):
+        limiter = GeminiRateLimiter(self.engine, timedelta(seconds=10), max_wait_seconds=0.01)
+        await asyncio.sleep(0.05)
+        await limiter.acquire()
+        extractor = make_extractor(limiter)
+        raw = "Synthetic direct request deferred for provider capacity"
+        with patch("app.main.pipeline", LeadPipeline(extractor)):
+            pending = await self.submit(raw)
+            self.assertEqual(pending.status_code, 503)
+            self.assertEqual(pending.json()["status"], "PENDING")
+            extractor._request.assert_not_called()
+            with self.engine.begin() as connection:
+                connection.execute(provider_rate_limits.update().values(next_start_at=func.clock_timestamp()))
+            finished = await self.submit(raw)
+        self.assertEqual(finished.status_code, 201)
+        self.assertEqual(finished.json()["lead_id"], pending.json()["lead_id"])
+        extractor._request.assert_awaited_once_with(raw)
+        with self.engine.begin() as connection:
+            connection.execute(provider_rate_limits.update().values(next_start_at=func.clock_timestamp()))

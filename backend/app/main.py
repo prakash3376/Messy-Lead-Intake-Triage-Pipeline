@@ -1,6 +1,11 @@
+import asyncio
+from contextlib import asynccontextmanager
+from datetime import timedelta
 from typing import Literal
+from uuid import UUID
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi.concurrency import run_in_threadpool
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
@@ -9,7 +14,10 @@ from pydantic import BaseModel
 from sqlalchemy import create_engine
 from sqlalchemy.exc import OperationalError, TimeoutError
 
+from .batch_service import BatchCreated, BatchStatus, create_batch, get_batch
+from .batch_worker import run_batch_workers
 from .config import Settings
+from .csv_upload import read_upload
 from .extraction import GeminiExtractor
 from .intake_models import (
     IngestResponse,
@@ -20,6 +28,7 @@ from .intake_models import (
 )
 from .intake_service import submit_intake
 from .pipeline import LeadPipeline
+from .provider_limit import GeminiRateLimiter
 
 
 class HealthResponse(BaseModel):
@@ -27,11 +36,6 @@ class HealthResponse(BaseModel):
 
 
 settings = Settings()
-pipeline = (
-    LeadPipeline(GeminiExtractor(settings.gemini_api_key, settings.gemini_model))
-    if settings.gemini_api_key and settings.gemini_api_key.get_secret_value().strip()
-    else None
-)
 engine = (
     create_engine(
         settings.database_url.get_secret_value(),
@@ -42,8 +46,31 @@ engine = (
     if settings.database_url is not None
     else None
 )
+pipeline = (
+    LeadPipeline(GeminiExtractor(
+        settings.gemini_api_key, settings.gemini_model,
+        limiter=GeminiRateLimiter(engine, timedelta(seconds=60 / settings.gemini_requests_per_minute)),
+    ))
+    if engine is not None and settings.gemini_api_key and settings.gemini_api_key.get_secret_value().strip()
+    else None
+)
 
-app = FastAPI(title="Messy Lead Intake & Triage Pipeline")
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    if engine is None or pipeline is None:
+        yield
+        return
+    stop = asyncio.Event()
+    workers = asyncio.create_task(run_batch_workers(engine, pipeline, stop))
+    try:
+        yield
+    finally:
+        stop.set()
+        await workers
+
+
+app = FastAPI(title="Messy Lead Intake & Triage Pipeline", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.cors_origins,
@@ -102,3 +129,34 @@ def ingest(submission: IntakeSubmission) -> JSONResponse:
             return JSONResponse(status_code=result.http_status, content=result.body.model_dump(mode="json"))
 
     return JSONResponse(status_code=503, content={"error": "Intake storage is temporarily unavailable. Try again."})
+
+
+@app.post("/api/batches", status_code=202, openapi_extra={
+    "requestBody": {"required": True, "content": {"multipart/form-data": {"schema": {
+        "type": "object", "required": ["file"], "properties": {"file": {"type": "string", "format": "binary"}},
+    }}}},
+})
+async def upload_batch(request: Request, response: Response) -> BatchCreated:
+    if engine is None:
+        raise HTTPException(503, "Batch storage is temporarily unavailable.")
+    data = await read_upload(request)
+    try:
+        created = await run_in_threadpool(create_batch, engine, data)
+    except (OperationalError, TimeoutError):
+        raise HTTPException(503, "Batch storage is temporarily unavailable.") from None
+    response.headers["Location"] = created.status_url
+    return created
+
+
+@app.get("/api/batches/{batch_id}")
+def batch_status(batch_id: UUID, response: Response) -> BatchStatus:
+    if engine is None:
+        raise HTTPException(503, "Batch storage is temporarily unavailable.")
+    try:
+        result = get_batch(engine, batch_id)
+    except (OperationalError, TimeoutError):
+        raise HTTPException(503, "Batch storage is temporarily unavailable.") from None
+    if result is None:
+        raise HTTPException(404, "Batch not found.")
+    response.headers["Cache-Control"] = "no-store"
+    return result

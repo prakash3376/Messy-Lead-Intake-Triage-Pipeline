@@ -29,7 +29,7 @@ class LeadPipeline:
         extracted = extraction.lead
         extraction_event = PipelineEvent(
             "EXTRACTION_SUCCEEDED" if extracted is not None else "EXTRACTION_FAILED",
-            {"errors": list(extraction.errors), "attempts": len(extraction.errors) + int(extracted is not None)},
+            {"errors": list(extraction.errors), "attempts": extraction.attempts},
             datetime.now(UTC),
         )
         if extracted is not None:
