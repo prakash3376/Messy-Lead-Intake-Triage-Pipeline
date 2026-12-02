@@ -391,3 +391,57 @@ class IntakePostgresTests(unittest.IsolatedAsyncioTestCase):
         extractor._request.assert_awaited_once_with(raw)
         with self.engine.begin() as connection:
             connection.execute(provider_rate_limits.update().values(next_start_at=func.clock_timestamp()))
+
+    async def test_review_preserves_original_response_and_is_idempotent(self):
+        raw = "Synthetic human review request"
+        extractor = make_extractor()
+        with patch("app.main.pipeline", LeadPipeline(extractor)):
+            received = await self.submit(raw)
+            original = received.json()
+            self.assertEqual(original["status"], "NEEDS_REVIEW")
+            path = f"/api/leads/{original['lead_id']}"
+            edits = {key: value for key, value in original["extracted"].items() if key != "missing_fields"}
+            invalid = await self.client.patch(f"{path}/extracted", json={**edits, "company_domain": "http://invalid.test/path"})
+            self.assertEqual(invalid.status_code, 422)
+            saved = await self.client.patch(f"{path}/extracted", json={**edits, "company_name": "Reviewed Co"})
+            self.assertEqual(saved.status_code, 200)
+            self.assertEqual(saved.json()["extracted"]["company_name"], "Reviewed Co")
+            self.assertNotIn("company_name", saved.json()["extracted"]["missing_fields"])
+            approvals = await asyncio.gather(*[
+                self.client.post(f"{path}/review", json={"action": "APPROVE"}) for _ in range(2)
+            ])
+            self.assertEqual([reply.status_code for reply in approvals], [200, 200])
+            self.assertEqual(approvals[0].json(), approvals[1].json())
+            approved = approvals[0].json()
+            self.assertEqual(approved["status"], "APPROVED")
+            events = [event for event in approved["trace"] if event["event_type"].startswith("REVIEW_")]
+            self.assertEqual([event["event_type"] for event in events], ["REVIEW_EDITED", "REVIEW_APPROVED"])
+            self.assertEqual(events[0]["details"]["original_extraction"], original["extracted"])
+            self.assertTrue(events[0]["created_at"])
+            rejected = await self.client.post(f"{path}/review", json={"action": "REJECT"})
+            self.assertEqual(rejected.status_code, 409)
+            readonly = await self.client.patch(f"{path}/extracted", json=edits)
+            self.assertEqual(readonly.status_code, 409)
+            duplicate = await self.submit(raw, "dm")
+            self.assertEqual(duplicate.json(), original)
+
+    async def test_filtered_export_escapes_formulas_and_ignores_list_pagination(self):
+        raw = "=Synthetic spreadsheet input"
+        extractor = make_extractor()
+        with patch("app.main.pipeline", LeadPipeline(extractor)):
+            original = (await self.submit(raw)).json()
+            another = (await self.submit("Synthetic export pagination match")).json()
+            await self.submit("Synthetic export exclusion")
+        for body in (original, another):
+            path = f"/api/leads/{body['lead_id']}/review"
+            self.assertEqual((await self.client.post(path, json={"action": "REJECT"})).status_code, 200)
+            self.assertEqual((await self.client.post(path, json={"action": "REJECT"})).status_code, 200)
+        page = await self.client.get("/api/leads", params={"status": "REJECTED", "limit": 1})
+        self.assertEqual(page.json()["total"], 2)
+        self.assertEqual(len(page.json()["leads"]), 1)
+        download = await self.client.get("/api/leads/export", params={"status": "REJECTED"})
+        self.assertEqual(download.status_code, 200)
+        rows = list(csv.DictReader(io.StringIO(download.content.decode("utf-8-sig"))))
+        self.assertEqual({row["lead_id"] for row in rows}, {original["lead_id"], another["lead_id"]})
+        self.assertTrue(all(row["status"] == "REJECTED" for row in rows))
+        self.assertIn("'" + raw, [row["raw_text"] for row in rows])

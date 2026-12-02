@@ -32,7 +32,7 @@ class IntakeSubmission(BaseModel):
         return value
 
 
-class ExtractedLead(BaseModel):
+class LeadFields(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid")
 
     contact_name: str | None
@@ -44,6 +44,9 @@ class ExtractedLead(BaseModel):
     budget: str | None
     summary: str
     confidence_score: float = Field(ge=0, le=1)
+
+
+class ExtractedLead(LeadFields):
     missing_fields: list[str]
 
 

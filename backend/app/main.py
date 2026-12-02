@@ -1,17 +1,17 @@
 import asyncio
 from contextlib import asynccontextmanager
 from datetime import timedelta
-from typing import Literal
+from typing import Annotated, Literal
 from uuid import UUID
 
-from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.concurrency import run_in_threadpool
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel
-from sqlalchemy import create_engine
+from sqlalchemy import Engine, create_engine
 from sqlalchemy.exc import OperationalError, TimeoutError
 
 from .batch_service import BatchCreated, BatchStatus, create_batch, get_batch
@@ -29,6 +29,8 @@ from .intake_models import (
 from .intake_service import submit_intake
 from .pipeline import LeadPipeline
 from .provider_limit import GeminiRateLimiter
+from .review_models import LeadDetail, LeadFilter, LeadPage, ReviewAction, ReviewFields
+from .review_service import export_leads, list_leads, read_lead, update_review
 
 
 class HealthResponse(BaseModel):
@@ -74,7 +76,7 @@ app = FastAPI(title="Messy Lead Intake & Triage Pipeline", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.cors_origins,
-    allow_methods=["GET", "POST"],
+    allow_methods=["GET", "POST", "PATCH"],
 )
 
 
@@ -160,3 +162,43 @@ def batch_status(batch_id: UUID, response: Response) -> BatchStatus:
         raise HTTPException(404, "Batch not found.")
     response.headers["Cache-Control"] = "no-store"
     return result
+
+
+def dashboard_engine() -> Engine:
+    if engine is None:
+        raise HTTPException(503, "Lead storage is temporarily unavailable.")
+    return engine
+
+
+DashboardEngine = Annotated[Engine, Depends(dashboard_engine)]
+
+
+@app.get("/api/leads")
+def get_leads(
+    database: DashboardEngine, status: LeadFilter | None = None,
+    limit: Annotated[int, Query(ge=1, le=100)] = 25, offset: Annotated[int, Query(ge=0)] = 0,
+) -> LeadPage:
+    return list_leads(database, status, limit, offset)
+
+
+@app.get("/api/leads/export")
+def download_leads(database: DashboardEngine, status: LeadFilter | None = None) -> StreamingResponse:
+    return StreamingResponse(export_leads(database, status), media_type="text/csv", headers={
+        "Content-Disposition": 'attachment; filename="lead-intake.csv"', "Cache-Control": "no-store",
+    })
+
+
+@app.get("/api/leads/{lead_id}")
+def lead_detail(lead_id: UUID, database: DashboardEngine) -> LeadDetail:
+    with database.connect() as connection:
+        return read_lead(connection, lead_id)
+
+
+@app.patch("/api/leads/{lead_id}/extracted")
+def edit_extracted(lead_id: UUID, edits: ReviewFields, database: DashboardEngine) -> LeadDetail:
+    return update_review(database, lead_id, edits=edits)
+
+
+@app.post("/api/leads/{lead_id}/review")
+def decide_review(lead_id: UUID, decision: ReviewAction, database: DashboardEngine) -> LeadDetail:
+    return update_review(database, lead_id, action=decision.action)

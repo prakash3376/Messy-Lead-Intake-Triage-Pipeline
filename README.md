@@ -39,7 +39,7 @@ curl.exe --fail -i -H "Origin: http://localhost:5173" http://127.0.0.1:8000/api/
 npm.cmd run build --prefix frontend
 ```
 
-Expect `{"status":"ok"}`, an `access-control-allow-origin` header matching the supplied origin, and the Alembic revision at `head`. On macOS or Linux, use `curl` for `curl.exe`. Open `http://localhost:5173` and look for **API connected**. The build writes to `frontend/dist/`.
+Expect `{"status":"ok"}`, an `access-control-allow-origin` header matching the supplied origin, and the Alembic revision at `head`. On macOS or Linux, use `curl` for `curl.exe`. Open `http://localhost:5173` and check that the lead queue loads. A fresh database shows **No leads yet**. The build writes to `frontend/dist/`.
 
 ## Public intake API
 
@@ -75,6 +75,14 @@ curl.exe -fsS "http://127.0.0.1:8000$($upload.status_url)"
 Each API process runs three CSV worker slots when Gemini is configured. Direct intake and CSV share one PostgreSQL rate limit for all Gemini attempts, including retries. `GEMINI_REQUESTS_PER_MINUTE` defaults to 5. Set it at or below the project's quota. When a first attempt cannot get a slot within 15 seconds, CSV retries the row later and direct intake returns `503 PENDING`. This setting controls request starts. Gemini also applies token and daily limits. [Gemini rate limits](https://aistudio.google.com/docs/rate-limits)
 
 Queued rows resume after a restart. An interrupted claim becomes eligible again after its two-minute lease expires. If the lead was saved before the interruption, the worker reuses its completed intake response. A graceful shutdown lets active rows finish. Without a Gemini key, uploads are accepted and valid rows stay queued until an API process starts with a key.
+
+### Dashboard and review
+
+Open `http://localhost:5173` to submit a lead, upload a CSV, or filter the queue. Open a lead to inspect its source message, extraction, original enrichment, and timestamped trace. For a Needs Review lead, save validated edits before clicking Approve or Reject. The trace retains the original extraction, and the enrichment remains the snapshot collected during intake.
+
+`GET /api/leads` accepts `status`, `limit`, and `offset`. `GET /api/leads/{lead_id}` includes the trace. `PATCH /api/leads/{lead_id}/extracted` saves the editable extraction fields and recomputes `missing_fields`. `POST /api/leads/{lead_id}/review` accepts `APPROVE` or `REJECT` as `action`. Repeating a completed action returns the current lead without adding another event. Other changes to a decided lead return `409`. Ingest duplicates still replay the original intake result.
+
+**Export to CSV** downloads every lead in the active filter. The server quotes all cells and prefixes formula-like text with an apostrophe. [CSV injection guidance](https://owasp.org/www-community/attacks/CSV_Injection)
 
 For the PostgreSQL integration tests, set `TEST_DATABASE_URL` to a test database connection string. The test suite creates an isolated schema and applies the migrations there.
 
