@@ -1,0 +1,57 @@
+# Messy Lead Intake & Triage Pipeline
+
+The React frontend displays the result of `GET /api/health` from FastAPI. PostgreSQL runs locally through Docker Compose, and Alembic manages database revisions.
+
+## Local startup
+
+Install Python 3.12 or later, Node.js 22.12 or later, and Docker with Compose v2. Start Docker and run the following from the repository root in PowerShell.
+
+```powershell
+Copy-Item .env.example .env
+Copy-Item frontend/.env.example frontend/.env
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r backend/requirements.txt
+npm.cmd ci --prefix frontend
+docker compose up -d --wait postgres
+.\.venv\Scripts\python.exe -m alembic -c backend/alembic.ini upgrade head
+```
+
+On macOS or Linux, use `cp` for `Copy-Item`, `python3` to create the virtual environment, `./.venv/bin/python` for the virtual environment interpreter, and `npm` for `npm.cmd`.
+
+Start the API from the repository root.
+
+```powershell
+.\.venv\Scripts\python.exe -m uvicorn app.main:app --app-dir backend --host 127.0.0.1 --port 8000 --reload --reload-dir backend
+```
+
+Start the frontend in a second terminal from the repository root.
+
+```powershell
+npm.cmd run dev --prefix frontend
+```
+
+## Verify locally
+
+```powershell
+curl.exe --fail http://127.0.0.1:8000/api/health
+curl.exe --fail -i -H "Origin: http://localhost:5173" http://127.0.0.1:8000/api/health
+.\.venv\Scripts\python.exe -m alembic -c backend/alembic.ini current
+npm.cmd run build --prefix frontend
+```
+
+Expect `{"status":"ok"}`, an `access-control-allow-origin` header matching the supplied origin, and the Alembic revision at `head`. On macOS or Linux, use `curl` for `curl.exe`. Open `http://localhost:5173` and look for **API connected**. The build writes to `frontend/dist/`.
+
+## Configuration and migrations
+
+- The root `.env` is for PostgreSQL and server configuration. If you change the local database user, password, or name, update `DATABASE_URL` to match and URL-encode reserved characters in the connection URL. PostgreSQL uses these settings when initializing its data volume.
+- `CORS_ORIGINS` is a JSON array of exact frontend origins, including scheme and port where applicable. Restart the API after changing it.
+- `frontend/.env` holds the public `VITE_API_BASE_URL`. Restart Vite or rebuild the deployed frontend after changing it. Vite embeds `VITE_` variables in browser assets, so keep credentials in server configuration. [Vite environment variables](https://vite.dev/guide/env-and-mode.html)
+- The health route checks whether the API is running. Use `alembic current` with the configuration above to check the database connection and revision.
+- Create a schema revision with `.\.venv\Scripts\python.exe -m alembic -c backend/alembic.ini revision -m "describe schema change"`. Fill in `upgrade()` and `downgrade()` in the generated file, then run `upgrade head`. Revision `0001` establishes the migration history before the first application tables.
+- Run `docker compose down` to stop PostgreSQL and retain its data volume.
+
+## Free-tier deployment approach
+
+1. Create a Neon Free PostgreSQL database for durable storage across API restarts. Use its direct TLS connection string as the backend `DATABASE_URL`, changing the URI scheme to `postgresql+psycopg://` and retaining the supplied query parameters. From your local terminal, set this server-side environment variable and run the same `alembic upgrade head` command against Neon before deploying each schema change. [Neon Free plan](https://neon.com/docs/introduction/plans)
+2. Deploy `backend/` as a Render Free Web Service. Use `pip install -r requirements.txt` to build it and `uvicorn app.main:app --host 0.0.0.0 --port $PORT` to start it. Set `DATABASE_URL` and `CORS_ORIGINS` in the backend service and use `/api/health` as its health check. Expect a cold start after the service idles. [Render FastAPI deployment](https://render.com/docs/deploy-fastapi) · [Render free services](https://render.com/docs/free)
+3. Deploy `frontend/` as a Render Static Site with build command `npm ci && npm run build` and publish directory `dist`. Set `VITE_API_BASE_URL` to the deployed API origin. Add the static site's HTTPS origin to `CORS_ORIGINS` on the backend. [Render Static Sites](https://render.com/docs/static-sites)
