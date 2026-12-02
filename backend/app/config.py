@@ -1,5 +1,6 @@
 from pathlib import Path
 
+from pydantic import SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -11,3 +12,4 @@ class Settings(BaseSettings):
     )
 
     cors_origins: list[str] = []
+    database_url: SecretStr | None = None

@@ -41,6 +41,24 @@ npm.cmd run build --prefix frontend
 
 Expect `{"status":"ok"}`, an `access-control-allow-origin` header matching the supplied origin, and the Alembic revision at `head`. On macOS or Linux, use `curl` for `curl.exe`. Open `http://localhost:5173` and look for **API connected**. The build writes to `frontend/dist/`.
 
+## Public intake API
+
+Send unauthenticated JSON to `POST /api/ingest`. `source` is required and accepts `email`, `form`, `dm`, or `transcript`. `raw_text` must be a nonblank string of at most 32,768 characters. `external_id` is optional and can be a string of up to 255 characters or `null`. Invalid submissions return HTTP `400` with an `error` and, when identifiable, a `field`.
+
+```powershell
+'{"source":"form","raw_text":"Synthetic request for a demo","external_id":"example-1"}' | curl.exe -sS -i -H "Content-Type: application/json" --data-binary '@-' http://127.0.0.1:8000/api/ingest
+```
+
+Valid submissions are saved before the API replies `503` with `status: PENDING` and a `lead_id`. Submitting the same text returns that ID across sources and external IDs. If processing is already underway, a duplicate receives `202` with `status: PROCESSING` and the same ID. After completion, duplicates receive the persisted success body and HTTP status. Each valid submission writes an audit event, including duplicate attempts.
+
+For the PostgreSQL integration tests, set `TEST_DATABASE_URL` to a test database connection string. The test suite creates an isolated schema and applies the migrations there.
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -r backend/requirements-dev.txt
+$env:PYTHONPATH = 'backend'
+.\.venv\Scripts\python.exe -m unittest discover -s backend/tests -v
+```
+
 ## Configuration and migrations
 
 - The root `.env` is for PostgreSQL and server configuration. If you change the local database user, password, or name, update `DATABASE_URL` to match and URL-encode reserved characters in the connection URL. PostgreSQL uses these settings when initializing its data volume.
