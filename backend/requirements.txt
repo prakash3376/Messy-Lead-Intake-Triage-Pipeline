@@ -1,6 +1,9 @@
+aiohttp>=3.12,<4
 alembic>=1.16,<2
+dnspython>=2.7,<3
 fastapi>=0.124,<1
 psycopg[binary]>=3.2,<4
 pydantic-settings>=2.10,<3
 SQLAlchemy>=2.0,<2.1
 uvicorn>=0.38,<1
+yarl>=1.17,<2

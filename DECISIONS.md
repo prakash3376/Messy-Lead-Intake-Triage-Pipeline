@@ -8,6 +8,10 @@ We hash the text after trimming surrounding whitespace and converting CRLF and C
 
 The form, CSV processor, and webhook can use the same validated submission and persistence service. Limiting text length bounds each record before storage. Validation errors identify the field without echoing the submitted text. The public endpoint requires no credentials, and database credentials stay on the server.
 
+## Extraction, enrichment, and routing
+
+Gemini proposes structured fields and intent. Pydantic validates its response, and the backend clears optional values it cannot find in the message. A bounded retry handles transient failure. When both attempts fail, the saved lead goes to review. Website checks disable automatic redirects and connect to validated public IPs while retaining the original hostname for TLS. An MX record verifies that a domain accepts mail, but cannot tell us whether an individual mailbox exists. A live website can qualify a lead who uses a free email as their contact address, but it cannot prove that the sender represents that company.
+
 ## Migration failure caught in testing
 
 The first migration smoke test failed because Alembic could not infer the audit foreign key's column type across separate table creation calls. Declaring the column as UUID explicitly fixed the migration.

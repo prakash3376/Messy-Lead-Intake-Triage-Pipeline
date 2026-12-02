@@ -1,20 +1,25 @@
 import asyncio
 import os
 import unittest
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from unittest.mock import patch
+from threading import Event
+from unittest.mock import AsyncMock, patch
 from uuid import UUID, uuid4
 
 from alembic import command
 from alembic.config import Config
 from httpx import ASGITransport, AsyncClient
+from pydantic import SecretStr
 from sqlalchemy import create_engine, select
 from sqlalchemy.engine import make_url
 from sqlalchemy.schema import CreateSchema, DropSchema
 
-from app.intake_models import MAX_RAW_TEXT_LENGTH
+from app.extraction import ExtractionResult, GeminiExtractor
+from app.intake_models import MAX_RAW_TEXT_LENGTH, ExtractedLead
 from app.intake_tables import intake_audit_events, intake_records
 from app.main import app
+from app.pipeline import LeadPipeline
 
 ENDPOINT = "/api/ingest"
 
@@ -75,6 +80,7 @@ class IntakePostgresTests(unittest.IsolatedAsyncioTestCase):
 
     async def asyncSetUp(self):
         self.enterContext(patch("app.main.engine", self.engine))
+        self.enterContext(patch("app.main.pipeline", None))
         self.client = await self.enterAsyncContext(
             AsyncClient(transport=ASGITransport(app=app), base_url="http://test")
         )
@@ -156,3 +162,73 @@ class IntakePostgresTests(unittest.IsolatedAsyncioTestCase):
                 replay = await self.submit(raw_text, "transcript")
                 self.assertEqual(replay.status_code, original_status)
                 self.assertEqual(replay.json(), body)
+
+    async def test_pipeline_claim_concurrency_completion_and_replay(self):
+        raw_text = "Synthetic pricing request from Alex, alex@sample.example"
+        extracted = ExtractedLead(
+            contact_name="Alex", email="alex@sample.example", company_name=None, company_domain=None,
+            intent="SALES", urgency="LOW", budget=None, summary="A pricing request", confidence_score=0.75,
+            missing_fields=["company_name", "company_domain", "budget"],
+        )
+        started, release = Event(), Event()
+
+        async def extract(_):
+            started.set()
+            if not await asyncio.to_thread(release.wait, 5):
+                raise AssertionError("Processing test did not release extraction")
+            return ExtractionResult(extracted, True)
+
+        extractor = GeminiExtractor(SecretStr("test"), "test-model")
+        with patch("app.main.pipeline", LeadPipeline(extractor)), patch.object(
+            extractor, "extract", side_effect=extract,
+        ) as send, patch("app.enrichment.check_mx", new_callable=AsyncMock, return_value=(True, None)):
+            task = asyncio.create_task(self.submit(raw_text))
+            try:
+                self.assertTrue(await asyncio.to_thread(started.wait, 5))
+                duplicate = await self.submit(raw_text, "dm")
+                self.assertEqual(duplicate.status_code, 202)
+            finally:
+                release.set()
+                original = await task
+            self.assertEqual(original.status_code, 201)
+            self.assertEqual(original.json()["status"], "AUTO_QUALIFIED")
+            self.assertEqual(duplicate.json()["lead_id"], original.json()["lead_id"])
+            replay = await self.submit(raw_text, "transcript")
+            self.assertEqual((replay.status_code, replay.json()), (201, original.json()))
+            send.assert_awaited_once_with(raw_text)
+
+        lead_id = UUID(original.json()["lead_id"])
+        with self.engine.connect() as connection:
+            record = connection.execute(select(intake_records).filter_by(id=lead_id)).one()
+            events = connection.execute(
+                select(intake_audit_events).filter_by(lead_id=lead_id).order_by(intake_audit_events.c.id)
+            ).all()
+        self.assertEqual(record.response_body, original.json())
+        self.assertEqual(record.processing_state, "COMPLETED")
+        self.assertIsNone(record.processing_token)
+        stages = [event for event in events if event.details is not None]
+        self.assertEqual([event.event_type for event in stages], ["EXTRACTION_SUCCEEDED", "ENRICHMENT_COMPLETED", "ROUTED"])
+        self.assertTrue(all(event.created_at.tzinfo for event in stages))
+
+    async def test_expired_claim_can_be_recovered_and_extraction_failure_is_retained(self):
+        raw_text = "Synthetic abandoned processing attempt"
+        pending = await self.submit(raw_text)
+        lead_id = UUID(pending.json()["lead_id"])
+        with self.engine.begin() as connection:
+            connection.execute(intake_records.update().where(intake_records.c.id == lead_id).values(
+                processing_state="PROCESSING", processing_token=uuid4(), updated_at=datetime.now(UTC) - timedelta(minutes=3),
+            ))
+        extractor = GeminiExtractor(SecretStr("test"), "test-model")
+        with patch("app.main.pipeline", LeadPipeline(extractor)), patch.object(
+            extractor, "_request", return_value=b"{",
+        ) as send:
+            response = await self.submit(raw_text, "form")
+        self.assertEqual(send.await_count, 2)
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(response.json()["lead_id"], str(lead_id))
+        self.assertEqual(response.json()["status"], "NEEDS_REVIEW")
+        with self.engine.connect() as connection:
+            event = connection.execute(select(intake_audit_events).filter_by(
+                lead_id=lead_id, event_type="EXTRACTION_FAILED",
+            )).one()
+        self.assertEqual(event.details, {"errors": ["gemini_invalid_output"] * 2, "attempts": 2})

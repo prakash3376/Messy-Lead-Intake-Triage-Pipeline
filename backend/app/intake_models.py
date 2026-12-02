@@ -5,6 +5,7 @@ from pydantic_core import PydanticCustomError
 
 MAX_RAW_TEXT_LENGTH = 32_768
 Source = Literal["email", "form", "dm", "transcript"]
+RoutingStatus = Literal["AUTO_QUALIFIED", "NEEDS_REVIEW", "REJECTED"]
 RawText = Annotated[str, StringConstraints(strict=True, max_length=MAX_RAW_TEXT_LENGTH)]
 ExternalId = Annotated[str, StringConstraints(strict=True, min_length=1, max_length=255)]
 
@@ -59,7 +60,7 @@ class EnrichmentResult(BaseModel):
 
 class IngestResponse(BaseModel):
     lead_id: str
-    status: Literal["AUTO_QUALIFIED", "NEEDS_REVIEW", "REJECTED"]
+    status: RoutingStatus
     extracted: ExtractedLead
     enrichment: EnrichmentResult
     routing_reason: str

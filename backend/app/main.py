@@ -10,6 +10,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.exc import OperationalError, TimeoutError
 
 from .config import Settings
+from .extraction import GeminiExtractor
 from .intake_models import (
     IngestResponse,
     IntakeError,
@@ -18,6 +19,7 @@ from .intake_models import (
     IntakeSubmission,
 )
 from .intake_service import submit_intake
+from .pipeline import LeadPipeline
 
 
 class HealthResponse(BaseModel):
@@ -25,6 +27,11 @@ class HealthResponse(BaseModel):
 
 
 settings = Settings()
+pipeline = (
+    LeadPipeline(GeminiExtractor(settings.gemini_api_key, settings.gemini_model))
+    if settings.gemini_api_key and settings.gemini_api_key.get_secret_value().strip()
+    else None
+)
 engine = (
     create_engine(
         settings.database_url.get_secret_value(),
@@ -88,7 +95,7 @@ def health() -> HealthResponse:
 def ingest(submission: IntakeSubmission) -> JSONResponse:
     if engine is not None:
         try:
-            result = submit_intake(engine, submission)
+            result = submit_intake(engine, submission, pipeline)
         except (OperationalError, TimeoutError):
             pass
         else:

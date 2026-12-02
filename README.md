@@ -49,7 +49,17 @@ Send unauthenticated JSON to `POST /api/ingest`. `source` is required and accept
 '{"source":"form","raw_text":"Synthetic request for a demo","external_id":"example-1"}' | curl.exe -sS -i -H "Content-Type: application/json" --data-binary '@-' http://127.0.0.1:8000/api/ingest
 ```
 
-Valid submissions are saved before the API replies `503` with `status: PENDING` and a `lead_id`. Submitting the same text returns that ID across sources and external IDs. If processing is already underway, a duplicate receives `202` with `status: PROCESSING` and the same ID. After completion, duplicates receive the persisted success body and HTTP status. Each valid submission writes an audit event, including duplicate attempts.
+Set `GEMINI_API_KEY` in the root `.env` using a Gemini Developer API key from a Free-tier project. `GEMINI_MODEL` defaults to `gemini-3.1-flash-lite` and can be set to another Free-tier model that supports structured output. Restart the API after changing either value. [Gemini model and pricing](https://aistudio.google.com/docs/models/gemini-3.1-flash-lite)
+
+The API saves valid input and returns `201` with `lead_id`, `status`, `extracted`, `enrichment`, and `routing_reason` after processing. Without a configured key, it saves the lead and returns `503 PENDING`. Resubmit the same text after configuring the key to process that lead. In-progress duplicates receive `202 PROCESSING` and the same ID. Completed duplicates receive the stored body and HTTP status. A later submission can reclaim an abandoned processing attempt after two minutes.
+
+### Routing and verification
+
+1. Failed extraction routes to `NEEDS_REVIEW` with explicit audit errors and unavailable extraction fields. Gemini gets up to 12 seconds per attempt and one retry for recoverable errors.
+2. Identifiable spam, gibberish, and non-actionable messages are `REJECTED`.
+3. Actionable `SUPPORT` and other leads outside `SALES` or `PARTNERSHIP` go to `NEEDS_REVIEW`. A sales or partnership lead needs confidence of at least `0.75`, a usable contact email, and either a verified non-free business email domain or a live company website. A free email can be used for contact when an independent website verifies the company. Known free email provider sites are excluded from website verification. Any remaining case goes to `NEEDS_REVIEW`.
+
+Email verification looks for a non-null DNS MX record and checks a list of common free providers. A final website `2xx` verifies availability. Title extraction is optional. The website check has a five-second deadline across DNS, connection, redirects, and body reads. It validates and pins public addresses at each hop and inspects at most 128 KiB for the title. Results and errors are stored with the lead and its audit trace.
 
 For the PostgreSQL integration tests, set `TEST_DATABASE_URL` to a test database connection string. The test suite creates an isolated schema and applies the migrations there.
 
@@ -71,5 +81,5 @@ $env:PYTHONPATH = 'backend'
 ## Free-tier deployment approach
 
 1. Create a Neon Free PostgreSQL database for durable storage across API restarts. Use its direct TLS connection string as the backend `DATABASE_URL`, changing the URI scheme to `postgresql+psycopg://` and retaining the supplied query parameters. From your local terminal, set this server-side environment variable and run the same `alembic upgrade head` command against Neon before deploying each schema change. [Neon Free plan](https://neon.com/docs/introduction/plans)
-2. Deploy `backend/` as a Render Free Web Service. Use `pip install -r requirements.txt` to build it and `uvicorn app.main:app --host 0.0.0.0 --port $PORT` to start it. Set `DATABASE_URL` and `CORS_ORIGINS` in the backend service and use `/api/health` as its health check. Expect a cold start after the service idles. [Render FastAPI deployment](https://render.com/docs/deploy-fastapi) · [Render free services](https://render.com/docs/free)
+2. Deploy `backend/` as a Render Free Web Service. Use `pip install -r requirements.txt` to build it and `uvicorn app.main:app --host 0.0.0.0 --port $PORT` to start it. Set `DATABASE_URL`, `CORS_ORIGINS`, and `GEMINI_API_KEY` in the backend service and use `/api/health` as its health check. Expect a cold start after the service idles. [Render FastAPI deployment](https://render.com/docs/deploy-fastapi) · [Render free services](https://render.com/docs/free)
 3. Deploy `frontend/` as a Render Static Site with build command `npm ci && npm run build` and publish directory `dist`. Set `VITE_API_BASE_URL` to the deployed API origin. Add the static site's HTTPS origin to `CORS_ORIGINS` on the backend. [Render Static Sites](https://render.com/docs/static-sites)
