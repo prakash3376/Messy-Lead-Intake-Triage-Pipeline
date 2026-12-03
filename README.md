@@ -1,6 +1,35 @@
 # Messy Lead Intake & Triage Pipeline
 
-The React frontend displays the result of `GET /api/health` from FastAPI. PostgreSQL runs locally through Docker Compose, and Alembic manages database revisions.
+A public dashboard that turns messy inbound messages into structured leads.
+Submit a message, upload a CSV, or call the intake API. Gemini extracts lead
+details, live checks verify email domains and company websites, and routing
+rules decide whether to qualify, reject, or send a lead for human review.
+
+## Live demo
+
+- [Open the lead dashboard](https://messy-lead-intake-triage-pipeline-1.onrender.com)
+- [Open the API docs](https://messy-lead-intake-triage-pipeline.onrender.com/docs)
+- [Architecture and design decisions](./DECISIONS.md)
+
+The dashboard and intake API are open without login. Use synthetic data when testing.
+
+### Try the live intake API
+
+Run this command in Windows PowerShell:
+
+```powershell
+'{"source":"email","raw_text":"Please send pricing for automating appointment reminders. Contact readme.demo@gmail.com."}' | curl.exe -sS -i -H "Content-Type: application/json" --data-binary '@-' https://messy-lead-intake-triage-pipeline.onrender.com/api/ingest
+```
+
+A successful response includes a `lead_id`, extracted details, and a routing
+reason. This Gmail-only inquiry should go to `NEEDS_REVIEW`.
+
+### Try the dashboard
+
+1. Submit a sample lead or upload a CSV.
+2. Open a lead to see its extracted fields, routing reason, and audit trace.
+3. Edit and approve a lead under **Needs Review**, then check **Approved**.
+4. Use **Export to CSV** to download the leads in the current filter.
 
 ## Local startup
 
@@ -113,7 +142,7 @@ $env:PYTHONPATH = 'backend'
 - Create a schema revision with `.\.venv\Scripts\python.exe -m alembic -c backend/alembic.ini revision -m "describe schema change"`. Fill in `upgrade()` and `downgrade()` in the generated file, then run `upgrade head`. Revision `0001` establishes the migration history before the first application tables.
 - Run `docker compose down` to stop PostgreSQL and retain its data volume.
 
-## Free-tier deployment approach
+## Deployment
 
 1. Create a Neon Free PostgreSQL database for durable storage across API restarts. Use its direct TLS connection string as the backend `DATABASE_URL`, changing the URI scheme to `postgresql+psycopg://` and retaining the supplied query parameters. From your local terminal, set this server-side environment variable and run the same `alembic upgrade head` command against Neon before deploying each schema change. [Neon Free plan](https://neon.com/docs/introduction/plans)
 2. Deploy `backend/` as a Render Free Web Service. Use `pip install -r requirements.txt` to build it and `uvicorn app.main:app --host 0.0.0.0 --port $PORT` to start it. Set `DATABASE_URL`, `CORS_ORIGINS`, and `GEMINI_API_KEY` in the backend service and use `/api/health` as its health check. Expect a cold start after the service idles. [Render FastAPI deployment](https://render.com/docs/deploy-fastapi) · [Render free services](https://render.com/docs/free)
